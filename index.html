@@ -97,6 +97,8 @@
 const id = name => document.getElementById(name);
 const button = id("start"), status = id("status"), scene = id("scene");
 const dots = id("revealed"), track = id("track"), pin = id("pin");
+const MIN_COUNTRY_REEL_MS = 2400;
+let reelStartedAt = 0;
 let watch = null, first = null, origin = null, last = null, timer = null, ready = false;
 
 function offset(from, to) {
@@ -151,15 +153,20 @@ function onFix(fix) {
     }
     if (fix.timestamp <= first.timestamp) return;
     origin = fix;
-    scene.classList.add("confirmed");
-    status.textContent = "已确认新加坡篇。";
+    const reelElapsed = performance.now() - reelStartedAt;
+    const remaining = Math.max(0, MIN_COUNTRY_REEL_MS - reelElapsed);
+
     timer = setTimeout(() => {
-      mark(plot(origin));
-      last = origin;
-      ready = true;
-      scene.classList.add("landed");
-      status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
-    }, 1150);
+      scene.classList.add("confirmed");
+      status.textContent = "已确认新加坡篇。";
+      timer = setTimeout(() => {
+        mark(plot(origin));
+        last = origin;
+        ready = true;
+        scene.classList.add("landed");
+        status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
+      }, 1150);
+    }, remaining);
     return;
   }
 
@@ -224,6 +231,7 @@ button.onclick = () => {
   track.replaceChildren();
   dots.replaceChildren();
   scene.className = "locating";
+  reelStartedAt = performance.now();
   button.textContent = "停止定位";
   status.textContent = "正在定位，请允许访问位置。";
 
