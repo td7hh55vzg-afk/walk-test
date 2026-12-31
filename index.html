@@ -86,7 +86,7 @@
           <span>韩国篇</span><span>法国篇</span><span>泰国篇</span>
           <span>加拿大篇</span><span>日本篇</span>
         </div>
-        <span class="country">新加坡篇</span>
+        <span id="country" class="country"></span>
       </div>
     </div>
   </div>
@@ -96,14 +96,16 @@
 <script>
 const id = name => document.getElementById(name);
 const button = id("start"), status = id("status"), scene = id("scene");
+const countryTitle = id("country");
 const dots = id("revealed"), track = id("track"), pin = id("pin");
 const MIN_COUNTRY_REEL_MS = 2400;
-let reelStartedAt = 0;
+let reelStartedAt = 0, sessionNumber = 0, countryBoundaries = null;
 let watch = null, first = null, origin = null, last = null, timer = null, ready = false;
 
 function offset(from, to) {
+  const longitudeDifference = ((to.longitude - from.longitude + 540) % 360) - 180;
   return [
-    (to.longitude - from.longitude) * 111320 * Math.cos(from.latitude * Math.PI / 180),
+    longitudeDifference * 111320 * Math.cos(from.latitude * Math.PI / 180),
     (from.latitude - to.latitude) * 111320
   ];
 }
@@ -112,8 +114,92 @@ function near(a, b) {
   return Math.hypot(...offset(a, b));
 }
 
-function insideTestArea({latitude, longitude}) {
-  return latitude > 1.30 && latitude < 1.41 && longitude > 103.79 && longitude < 103.94;
+function loadCountryBoundaries() {
+  if (!countryBoundaries) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    countryBoundaries = fetch("./country-boundaries.json", {signal: controller.signal})
+      .then(response => {
+        if (!response.ok) throw new Error("Country boundaries unavailable");
+        return response.json();
+      })
+      .then(({regions}) => {
+        if (!Array.isArray(regions) || !regions.length) throw new Error("Country boundaries missing");
+        return regions;
+      })
+      .catch(() => {
+        countryBoundaries = null;
+        return null;
+      })
+      .finally(() => clearTimeout(timeout));
+  }
+  return countryBoundaries;
+}
+
+function ringContains(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+    const [x1, y1, x2, y2] = [ring[i], ring[i + 1], ring[j], ring[j + 1]];
+    if ((y1 > y) !== (y2 > y) && x < x1 + (x2 - x1) * (y - y1) / (y2 - y1)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function distanceToRing(x, y, ring, metersPerLongitude) {
+  let distance = Infinity;
+  for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+    const ax = (ring[j] - x) * metersPerLongitude;
+    const ay = (ring[j + 1] - y) * 111320;
+    const dx = (ring[i] - ring[j]) * metersPerLongitude;
+    const dy = (ring[i + 1] - ring[j + 1]) * 111320;
+    const squaredLength = dx * dx + dy * dy;
+    const t = squaredLength ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / squaredLength)) : 0;
+    distance = Math.min(distance, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return distance;
+}
+
+function countryAt({latitude, longitude}, regions) {
+  // Simplified land polygons can miss nearby islands and coastline changes.
+  const coastTolerance = 2500;
+  const countrySeparation = 1000;
+  const searchRadius = coastTolerance + countrySeparation;
+  const metersPerLongitude = Math.max(1, 111320 * Math.cos(latitude * Math.PI / 180));
+  const xPadding = searchRadius / metersPerLongitude;
+  const yPadding = searchRadius / 111320;
+  const longitudes = [longitude];
+  if (longitude + xPadding > 180) longitudes.push(longitude - 360);
+  if (longitude - xPadding < -180) longitudes.push(longitude + 360);
+  const containing = new Set();
+  const nearby = new Map();
+
+  for (const {name, polygons} of regions) {
+    for (const {bounds: [west, south, east, north], rings} of polygons) {
+      if (latitude < south - yPadding || latitude > north + yPadding) continue;
+      const [outer, ...holes] = rings;
+      for (const x of longitudes) {
+        if (x < west - xPadding || x > east + xPadding) continue;
+        const y = latitude;
+        if (ringContains(x, y, outer) && !holes.some(ring => ringContains(x, y, ring))) {
+          containing.add(name);
+        } else {
+          const meters = distanceToRing(x, y, outer, metersPerLongitude);
+          if (meters <= searchRadius && meters < (nearby.get(name) ?? Infinity)) {
+            nearby.set(name, meters);
+          }
+        }
+      }
+    }
+  }
+
+  if (containing.size) return containing.size === 1 ? containing.values().next().value : null;
+  const [nearest, next] = [...nearby.entries()].sort((a, b) => a[1] - b[1]);
+  if (nearest && nearest[1] <= coastTolerance && (!next || next[1] - nearest[1] >= countrySeparation)) {
+    return nearest[0];
+  }
+  return null;
 }
 
 function addSVG(parent, tag, attrs) {
@@ -132,7 +218,30 @@ function mark(point) {
   pin.setAttribute("transform", `translate(${point.x} ${point.y})`);
 }
 
-function onFix(fix) {
+async function revealChapter(fix, session, boundaryData) {
+  const regions = await boundaryData;
+  if (watch === null || session !== sessionNumber) return;
+
+  const name = regions ? countryAt(fix.coords, regions) : null;
+  const chapter = name ? `${name}篇` : "当前位置";
+  const remaining = Math.max(0, MIN_COUNTRY_REEL_MS - (performance.now() - reelStartedAt));
+
+  timer = setTimeout(() => {
+    countryTitle.textContent = chapter;
+    scene.classList.add("confirmed");
+    status.textContent = name ? `已确认${chapter}。` : "国家或地区暂未确认，正在显示当前位置。";
+    timer = setTimeout(() => {
+      mark(plot(fix));
+      last = fix;
+      ready = true;
+      scene.classList.add("landed");
+      status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
+    }, 1150);
+  }, remaining);
+}
+
+function onFix(fix, session, boundaryData) {
+  if (origin && !ready) return;
   const {accuracy} = fix.coords;
   if (accuracy > 25) {
     first = last = null;
@@ -141,11 +250,6 @@ function onFix(fix) {
   }
 
   if (!origin) {
-    if (!insideTestArea(fix.coords)) {
-      first = null;
-      status.textContent = "当前位置超出本版新加坡市区测试范围。";
-      return;
-    }
     if (!first || fix.timestamp - first.timestamp > 25000 || near(first.coords, fix.coords) > 18) {
       first = fix;
       status.textContent = "已收到位置。请站定，等待下一次定位确认。";
@@ -153,24 +257,11 @@ function onFix(fix) {
     }
     if (fix.timestamp <= first.timestamp) return;
     origin = fix;
-    const reelElapsed = performance.now() - reelStartedAt;
-    const remaining = Math.max(0, MIN_COUNTRY_REEL_MS - reelElapsed);
-
-    timer = setTimeout(() => {
-      scene.classList.add("confirmed");
-      status.textContent = "已确认新加坡篇。";
-      timer = setTimeout(() => {
-        mark(plot(origin));
-        last = origin;
-        ready = true;
-        scene.classList.add("landed");
-        status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
-      }, 1150);
-    }, remaining);
+    status.textContent = "位置已确认，正在识别国家或地区。";
+    revealChapter(fix, session, boundaryData);
     return;
   }
 
-  if (!ready) return;
   const point = plot(fix);
   if (!last) {
     last = fix;
@@ -235,10 +326,14 @@ button.onclick = () => {
   button.textContent = "停止定位";
   status.textContent = "正在定位，请允许访问位置。";
 
+  const session = ++sessionNumber;
+  const boundaryData = loadCountryBoundaries();
   watch = navigator.geolocation.watchPosition(
-    fix => { if (watch !== null) onFix(fix); },
+    fix => {
+      if (watch !== null && session === sessionNumber) onFix(fix, session, boundaryData);
+    },
     error => {
-      if (watch === null) return;
+      if (watch === null || session !== sessionNumber) return;
       if (error.code === 1) stop("请在 Safari 网站设置中允许位置访问。");
       else {
         first = last = null;
