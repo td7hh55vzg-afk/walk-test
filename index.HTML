@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人生地图 · 步行测试</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101820; color: #edf1e8; font: 16px system-ui; }
+  main { max-width: 480px; margin: auto; padding: 16px; }
+  #scene { position: relative; overflow: hidden; border: 1px solid #40545f; border-radius: 16px; }
+  svg { display: block; width: 100%; height: auto; }
+  .splash {
+    position: absolute; inset: 0; display: grid; place-content: center;
+    text-align: center; pointer-events: none;
+  }
+  h1 { margin: 0 0 6px; font-size: 40px; letter-spacing: .12em; }
+  .window {
+    height: 1.7em; overflow: hidden; font-size: 23px; color: #e7cea2;
+    mask-image: linear-gradient(transparent, black 19%, black 81%, transparent);
+  }
+  .window span { display: block; height: 1.7em; line-height: 1.7em; }
+  .window .reel, .window .country { display: none; }
+  .locating .standby, .confirmed .reel { display: none; }
+  .locating:not(.confirmed) .reel { display: block; animation: roll 1.5s linear infinite; }
+  .confirmed .country { display: block; animation: settle .25s ease-out both; }
+  .confirmed .splash { animation: fade .45s ease-in .7s forwards; }
+  .landed .splash { visibility: hidden; }
+  #pin, #revealed { opacity: 0; }
+  .landed #pin { opacity: 1; }
+  .landed #pin-dot { animation: land .55s ease-out both; }
+  .landed #revealed {
+    transform-box: view-box; transform-origin: 180px 200px;
+    animation: spread 1.9s ease-out .35s both;
+  }
+  #track path {
+    fill: none; stroke: #edcf96; stroke-width: 6; stroke-linecap: round;
+    stroke-dasharray: 1; animation: trace 1.2s linear both;
+  }
+  @keyframes roll { to { transform: translateY(-87.5%); } }
+  @keyframes settle { from { transform: translateY(.45em); opacity: .45; } }
+  @keyframes fade { to { opacity: 0; visibility: hidden; } }
+  @keyframes land { from { transform: translateY(-35px); opacity: 0; } }
+  @keyframes spread { from { transform: scale(.035); opacity: 0; } to { opacity: 1; } }
+  @keyframes trace { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  button {
+    min-height: 44px; margin-top: 12px; padding: 8px 14px; border: 0;
+    border-radius: 8px; background: #b9ddda; color: #19343b; font: inherit;
+  }
+  p { color: #c3d1d0; line-height: 1.5; }
+  @media (prefers-reduced-motion: reduce) {
+    .locating:not(.confirmed) .reel { display: none; }
+    .locating:not(.confirmed) .standby { display: block; }
+    .landed #pin-dot, #track path { animation: none; }
+    .landed #revealed { animation: none; opacity: 1; }
+  }
+</style>
+<main>
+  <div id="scene">
+    <svg viewBox="0 0 360 400" role="img" aria-label="迷雾和相对起点的步行轨迹">
+      <defs>
+        <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse">
+          <path d="M26 0H0V26" fill="none" stroke="#536e70" stroke-opacity=".65"/>
+        </pattern>
+        <radialGradient id="edge">
+          <stop offset=".55" stop-color="white"/>
+          <stop offset="1" stop-color="white" stop-opacity="0"/>
+        </radialGradient>
+        <mask id="fog" maskUnits="userSpaceOnUse" x="0" y="0" width="360" height="400">
+          <g id="revealed" fill="url(#edge)"></g>
+        </mask>
+      </defs>
+      <rect width="360" height="400" fill="#14212a"/>
+      <g mask="url(#fog)">
+        <rect width="360" height="400" fill="#365650"/>
+        <rect width="360" height="400" fill="url(#grid)"/>
+      </g>
+      <g id="track"></g>
+      <g id="pin"><circle id="pin-dot" r="6" fill="#ffeab0" stroke="#182a30" stroke-width="2"/></g>
+    </svg>
+    <div class="splash">
+      <h1>人生地图</h1>
+      <div class="window">
+        <span class="standby">等待定位</span>
+        <div class="reel" aria-hidden="true">
+          <span>日本篇</span><span>澳大利亚篇</span><span>新西兰篇</span>
+          <span>韩国篇</span><span>法国篇</span><span>泰国篇</span>
+          <span>加拿大篇</span><span>日本篇</span>
+        </div>
+        <span class="country">新加坡篇</span>
+      </div>
+    </div>
+  </div>
+  <button id="start" type="button">开始定位</button>
+  <p id="status" role="status">在室外点「开始定位」，站定等位置点落下。</p>
+</main>
+<script>
+const id = name => document.getElementById(name);
+const button = id("start"), status = id("status"), scene = id("scene");
+const dots = id("revealed"), track = id("track"), pin = id("pin");
+let watch = null, first = null, origin = null, last = null, timer = null, ready = false;
+
+function offset(from, to) {
+  return [
+    (to.longitude - from.longitude) * 111320 * Math.cos(from.latitude * Math.PI / 180),
+    (from.latitude - to.latitude) * 111320
+  ];
+}
+
+function near(a, b) {
+  return Math.hypot(...offset(a, b));
+}
+
+function insideTestArea({latitude, longitude}) {
+  return latitude > 1.30 && latitude < 1.41 && longitude > 103.79 && longitude < 103.94;
+}
+
+function addSVG(parent, tag, attrs) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  parent.append(node);
+}
+
+function plot(fix) {
+  const [east, south] = offset(origin.coords, fix.coords);
+  return {x: 180 + 2.6 * east, y: 200 + 2.6 * south};
+}
+
+function mark(point) {
+  addSVG(dots, "circle", {cx: point.x, cy: point.y, r: 50});
+  pin.setAttribute("transform", `translate(${point.x} ${point.y})`);
+}
+
+function onFix(fix) {
+  const {accuracy} = fix.coords;
+  if (accuracy > 25) {
+    first = last = null;
+    status.textContent = `定位精度约 ±${Math.round(accuracy)} 米。等待信号稳定…`;
+    return;
+  }
+
+  if (!origin) {
+    if (!insideTestArea(fix.coords)) {
+      first = null;
+      status.textContent = "当前位置超出本版新加坡市区测试范围。";
+      return;
+    }
+    if (!first || fix.timestamp - first.timestamp > 25000 || near(first.coords, fix.coords) > 18) {
+      first = fix;
+      status.textContent = "已收到位置。请站定，等待下一次定位确认。";
+      return;
+    }
+    if (fix.timestamp <= first.timestamp) return;
+    origin = fix;
+    scene.classList.add("confirmed");
+    status.textContent = "已确认新加坡篇。";
+    timer = setTimeout(() => {
+      mark(plot(origin));
+      last = origin;
+      ready = true;
+      scene.classList.add("landed");
+      status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
+    }, 1150);
+    return;
+  }
+
+  if (!ready) return;
+  const point = plot(fix);
+  if (!last) {
+    last = fix;
+    mark(point);
+    return;
+  }
+
+  const meters = near(last.coords, fix.coords);
+  const seconds = (fix.timestamp - last.timestamp) / 1000;
+  if (seconds <= 0) return;
+
+  if (seconds > 25 || meters > 35) {
+    last = fix;
+    mark(point);
+    status.textContent = "定位有缺口，该段留空。";
+    return;
+  }
+
+  if (meters < Math.max(6, accuracy * .55)) return;
+  if (meters / seconds > 3) {
+    last = null;
+    status.textContent = "定位跳动较大，等待重新定位。";
+    return;
+  }
+
+  const start = plot(last);
+  addSVG(track, "path", {
+    d: `M${start.x} ${start.y}L${point.x} ${point.y}`,
+    pathLength: 1
+  });
+  mark(point);
+  last = fix;
+  status.textContent = `新记录约 ${Math.round(meters)} 米，定位精度约 ±${Math.round(accuracy)} 米。`;
+}
+
+function stop(message) {
+  navigator.geolocation.clearWatch(watch);
+  clearTimeout(timer);
+  watch = null;
+  scene.className = ready ? "landed" : "";
+  button.textContent = "重新开始";
+  status.textContent = message;
+}
+
+button.onclick = () => {
+  if (watch !== null) {
+    stop("已停止定位。");
+    return;
+  }
+
+  if (!window.isSecureContext || !navigator.geolocation) {
+    status.textContent = "请用 Safari 打开发布后的 HTTPS 链接。";
+    return;
+  }
+
+  first = origin = last = null;
+  ready = false;
+  track.replaceChildren();
+  dots.replaceChildren();
+  scene.className = "locating";
+  button.textContent = "停止定位";
+  status.textContent = "正在定位，请允许访问位置。";
+
+  watch = navigator.geolocation.watchPosition(
+    fix => { if (watch !== null) onFix(fix); },
+    error => {
+      if (watch === null) return;
+      if (error.code === 1) stop("请在 Safari 网站设置中允许位置访问。");
+      else {
+        first = last = null;
+        status.textContent = "暂时收不到定位。请保持页面打开，在室外稍等。";
+      }
+    },
+    {enableHighAccuracy: true, maximumAge: 0, timeout: 15000}
+  );
+};
+</script>
+</html>
