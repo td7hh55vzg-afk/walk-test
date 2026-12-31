@@ -82,6 +82,9 @@
         <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse">
           <path id="grid-line" d="M26 0H0V26" fill="none" stroke="#536e70" stroke-opacity=".65"/>
         </pattern>
+        <pattern id="coarse-grid" width="52" height="52" patternUnits="userSpaceOnUse">
+          <path id="coarse-grid-line" d="M52 0H0V52" fill="none" stroke="#536e70" stroke-opacity=".65"/>
+        </pattern>
         <radialGradient id="edge">
           <stop offset=".55" stop-color="white"/>
           <stop offset="1" stop-color="white" stop-opacity="0"/>
@@ -96,7 +99,8 @@
       <rect width="360" height="400" fill="#14212a"/>
       <g mask="url(#fog)">
         <rect width="360" height="400" fill="#365650"/>
-        <rect width="360" height="400" fill="url(#grid)"/>
+        <rect id="grid-layer" width="360" height="400" fill="url(#grid)"/>
+        <rect id="coarse-grid-layer" width="360" height="400" fill="url(#coarse-grid)" opacity="0"/>
       </g>
       <g id="route-view">
         <g id="saved-track"></g>
@@ -136,7 +140,11 @@ const countryTitle = id("country");
 const dots = id("revealed"), track = id("track"), pin = id("pin");
 const savedDots = id("saved-revealed"), savedTrack = id("saved-track");
 const storageStatus = id("storage-status");
-const map = id("map"), grid = id("grid"), gridLine = id("grid-line");
+const map = id("map");
+const gridLayers = [
+  {pattern: id("grid"), line: id("grid-line"), layer: id("grid-layer")},
+  {pattern: id("coarse-grid"), line: id("coarse-grid-line"), layer: id("coarse-grid-layer")}
+];
 const revealView = id("reveal-view"), routeView = id("route-view");
 const distantPoints = id("distant-points"), savedPoints = id("saved-points"), currentPoints = id("current-points");
 const overviewButton = id("overview"), centerButton = id("recenter");
@@ -144,6 +152,7 @@ const MAP_WIDTH = 360, MAP_HEIGHT = 400, PIXELS_PER_METER = 2.6;
 const MIN_ZOOM = .000001, MAX_ZOOM = 8;
 const pointers = new Map();
 let camera = {scale: 1, x: 0, y: 0};
+let cameraFrame = null;
 let pinPoint = null, exploredBounds = null, overview = false;
 const MAX_STEP_METERS = 35, REVEAL_RADIUS = 50;
 const MIN_COUNTRY_REEL_MS = 2400;
@@ -375,8 +384,8 @@ function mark(point, anchor = false) {
   if (anchor) addSVG(currentPoints, "path", {d: anchorPath(point)});
   includeFootprint(point);
   pinPoint = point;
-  if (overview) fitFootprints();
-  else showCamera(camera.scale, camera.x, camera.y);
+  placePin();
+  if (overview && cameraFrame === null) fitFootprints();
 }
 
 function showCamera(scale, x, y) {
@@ -386,18 +395,92 @@ function showCamera(scale, x, y) {
   routeView.setAttribute("transform", transform);
   distantPoints.setAttribute("visibility", scale < .08 ? "visible" : "hidden");
 
-  const spacing = 26 * 2 ** Math.round(-Math.log2(scale)) * scale;
-  grid.setAttribute("width", spacing);
-  grid.setAttribute("height", spacing);
-  grid.setAttribute("x", x % spacing);
-  grid.setAttribute("y", y % spacing);
-  gridLine.setAttribute("d", `M${spacing} 0H0V${spacing}`);
-
-  if (pinPoint) {
-    const screenX = pinPoint.x * scale + x;
-    const screenY = pinPoint.y * scale + y;
-    pin.setAttribute("transform", `translate(${screenX} ${screenY})`);
+  const level = -Math.log2(scale);
+  const lower = Math.floor(level);
+  const blend = level - lower;
+  let spacing = 26 * 2 ** lower * scale;
+  for (const [index, {pattern, line, layer}] of gridLayers.entries()) {
+    pattern.setAttribute("width", spacing);
+    pattern.setAttribute("height", spacing);
+    pattern.setAttribute("x", x % spacing);
+    pattern.setAttribute("y", y % spacing);
+    line.setAttribute("d", `M${spacing} 0H0V${spacing}`);
+    layer.setAttribute("opacity", index ? blend : 1 - blend);
+    spacing *= 2;
   }
+  placePin();
+}
+
+function placePin() {
+  if (!pinPoint) return;
+  const screenX = pinPoint.x * camera.scale + camera.x;
+  const screenY = pinPoint.y * camera.scale + camera.y;
+  pin.setAttribute("transform", `translate(${screenX} ${screenY})`);
+}
+
+function cancelCameraFlight() {
+  if (cameraFrame !== null) cancelAnimationFrame(cameraFrame);
+  cameraFrame = null;
+}
+
+function viewCenter({scale, x, y}) {
+  return {x: (MAP_WIDTH / 2 - x) / scale, y: (MAP_HEIGHT / 2 - y) / scale};
+}
+
+function animateCamera(target, finish) {
+  cancelCameraFlight();
+  const start = camera;
+  const zoomTravel = Math.abs(Math.log2(target.scale / start.scale));
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      (zoomTravel < .001 && Math.hypot(target.x - start.x, target.y - start.y) < .25)) {
+    showCamera(target.scale, target.x, target.y);
+    return;
+  }
+
+  const from = viewCenter(start), to = viewCenter(target);
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const travel = Math.max(Math.abs(dx) / MAP_WIDTH, Math.abs(dy) / MAP_HEIGHT);
+  const widest = 1 / Math.min(start.scale, target.scale);
+  const transitWidth = Math.min(1 / MIN_ZOOM, travel * 1.5);
+  const logStart = -Math.log(start.scale), logEnd = -Math.log(target.scale);
+  const pullback = transitWidth > widest * 1.05 ? Math.log(transitWidth) - (logStart + logEnd) / 2 : 0;
+  const widthAt = progress => {
+    const logWidth = logStart + (logEnd - logStart) * progress +
+      pullback * Math.sin(Math.PI * progress) ** 2;
+    return Math.min(1 / MIN_ZOOM, Math.exp(logWidth));
+  };
+
+  // Travel farther per frame while zoomed out, so long moves stay smooth on screen.
+  const samples = 64;
+  const distances = [0];
+  let previousWidth = widthAt(0);
+  for (let i = 1; i <= samples; i++) {
+    const width = widthAt(i / samples);
+    distances.push(distances[i - 1] + (previousWidth + width) / 2);
+    previousWidth = width;
+  }
+
+  const duration = Math.min(1500, 480 + 115 * zoomTravel + 270 * Math.min(2, travel / widest));
+  const began = performance.now();
+  function frame(now) {
+    const fraction = Math.max(0, Math.min(1, (now - began) / duration));
+    if (fraction === 1) {
+      cameraFrame = null;
+      showCamera(target.scale, target.x, target.y);
+      finish();
+      return;
+    }
+    const progress = fraction * fraction * (3 - 2 * fraction);
+    const sample = progress * samples;
+    const lower = Math.min(samples - 1, Math.floor(sample));
+    const traveled = (distances[lower] + (distances[lower + 1] - distances[lower]) * (sample - lower)) /
+      distances[samples];
+    const scale = 1 / widthAt(progress);
+    showCamera(scale, MAP_WIDTH / 2 - (from.x + dx * traveled) * scale,
+      MAP_HEIGHT / 2 - (from.y + dy * traveled) * scale);
+    cameraFrame = requestAnimationFrame(frame);
+  }
+  cameraFrame = requestAnimationFrame(frame);
 }
 
 function setOverview(enabled) {
@@ -414,8 +497,11 @@ function fitFootprints() {
     (MAP_WIDTH - 2 * margin) / (right - left + 2 * REVEAL_RADIUS),
     (MAP_HEIGHT - 2 * margin) / (bottom - top + 2 * REVEAL_RADIUS)
   );
-  showCamera(scale, (MAP_WIDTH - (left + right) * scale) / 2,
-    (MAP_HEIGHT - (top + bottom) * scale) / 2);
+  animateCamera({
+    scale,
+    x: (MAP_WIDTH - (left + right) * scale) / 2,
+    y: (MAP_HEIGHT - (top + bottom) * scale) / 2
+  }, fitFootprints);
 }
 
 function includeFootprint(point) {
@@ -432,6 +518,7 @@ function includeFootprint(point) {
 function moveCamera(before, after, ratio) {
   const scale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.scale * ratio));
   const change = scale / camera.scale;
+  cancelCameraFlight();
   setOverview(false);
   showCamera(scale, after.x - (before.x - camera.x) * change,
     after.y - (before.y - camera.y) * change);
@@ -457,6 +544,8 @@ function fingerPosition() {
 
 map.onpointerdown = event => {
   if (!ready || pointers.size >= 2 || (event.pointerType === "mouse" && event.button !== 0)) return;
+  cancelCameraFlight();
+  setOverview(false);
   pointers.set(event.pointerId, mapPoint(event));
   map.setPointerCapture(event.pointerId);
 };
@@ -501,10 +590,18 @@ overviewButton.onclick = () => {
   fitFootprints();
 };
 
-centerButton.onclick = () => {
+function centerOnPosition() {
   if (!pinPoint) return;
+  animateCamera({
+    scale: 1,
+    x: MAP_WIDTH / 2 - pinPoint.x,
+    y: MAP_HEIGHT / 2 - pinPoint.y
+  }, centerOnPosition);
+}
+
+centerButton.onclick = () => {
   setOverview(false);
-  showCamera(1, MAP_WIDTH / 2 - pinPoint.x, MAP_HEIGHT / 2 - pinPoint.y);
+  centerOnPosition();
 };
 
 async function revealChapter(fix, session, boundaryData) {
@@ -618,6 +715,7 @@ button.onclick = () => {
   savedPoints.replaceChildren();
   currentPoints.replaceChildren();
   pointers.clear();
+  cancelCameraFlight();
   pinPoint = exploredBounds = null;
   setOverview(false);
   showCamera(1, 0, 0);
