@@ -9,6 +9,9 @@
   main { max-width: 480px; margin: auto; padding: 16px; }
   #scene { position: relative; overflow: hidden; border: 1px solid #40545f; border-radius: 16px; }
   svg { display: block; width: 100%; height: auto; }
+  .landed #map { touch-action: none; cursor: grab; user-select: none; }
+  .landed #map:active { cursor: grabbing; }
+  #map:focus-visible { outline: 2px solid #b9ddda; outline-offset: -2px; }
   .splash {
     position: absolute; inset: 0; display: grid; place-content: center;
     text-align: center; pointer-events: none;
@@ -34,10 +37,16 @@
   }
   #track path, #saved-track path {
     fill: none; stroke: #edcf96; stroke-width: 6; stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+  }
+  #distant-points path {
+    fill: none; stroke: #edcf96; stroke-width: 4; stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
   }
   #track path { stroke-dasharray: 1; animation: trace 1.2s linear both; }
-  #saved-revealed, #saved-track { opacity: 0; }
-  .landed.history-ready #saved-revealed, .landed.history-ready #saved-track {
+  #saved-revealed, #saved-track, #saved-points { opacity: 0; }
+  .landed.history-ready #saved-revealed, .landed.history-ready #saved-track,
+  .landed.history-ready #saved-points {
     opacity: 1; transition: opacity .8s ease-out 1s;
   }
   #storage-status { font-size: .875rem; }
@@ -51,29 +60,37 @@
     min-height: 44px; margin-top: 12px; padding: 8px 14px; border: 0;
     border-radius: 8px; background: #b9ddda; color: #19343b; font: inherit;
   }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  .controls button { background: #253942; color: #edf1e8; }
+  #start, .controls button[aria-pressed="true"] { background: #b9ddda; color: #19343b; }
+  .controls button:disabled { opacity: .52; }
   p { color: #c3d1d0; line-height: 1.5; }
   @media (prefers-reduced-motion: reduce) {
     .locating:not(.confirmed) .reel { display: none; }
     .locating:not(.confirmed) .standby { display: block; }
     .landed #pin-dot, #track path { animation: none; }
     .landed #revealed { animation: none; opacity: 1; }
-    .landed.history-ready #saved-revealed, .landed.history-ready #saved-track { transition: none; }
+    .landed.history-ready #saved-revealed, .landed.history-ready #saved-track,
+    .landed.history-ready #saved-points { transition: none; }
   }
 </style>
 <main>
   <div id="scene">
-    <svg viewBox="0 0 360 400" role="img" aria-label="迷雾和相对起点的步行轨迹">
+    <svg id="map" viewBox="0 0 360 400" tabindex="0"
+      aria-label="探索地图。双指缩放，拖动浏览。键盘可用加减键缩放，方向键移动。">
       <defs>
         <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse">
-          <path d="M26 0H0V26" fill="none" stroke="#536e70" stroke-opacity=".65"/>
+          <path id="grid-line" d="M26 0H0V26" fill="none" stroke="#536e70" stroke-opacity=".65"/>
         </pattern>
         <radialGradient id="edge">
           <stop offset=".55" stop-color="white"/>
           <stop offset="1" stop-color="white" stop-opacity="0"/>
         </radialGradient>
         <mask id="fog" maskUnits="userSpaceOnUse" x="0" y="0" width="360" height="400">
-          <g id="saved-revealed" fill="url(#edge)"></g>
-          <g id="revealed" fill="url(#edge)"></g>
+          <g id="reveal-view">
+            <g id="saved-revealed" fill="url(#edge)"></g>
+            <g id="revealed" fill="url(#edge)"></g>
+          </g>
         </mask>
       </defs>
       <rect width="360" height="400" fill="#14212a"/>
@@ -81,8 +98,14 @@
         <rect width="360" height="400" fill="#365650"/>
         <rect width="360" height="400" fill="url(#grid)"/>
       </g>
-      <g id="saved-track"></g>
-      <g id="track"></g>
+      <g id="route-view">
+        <g id="saved-track"></g>
+        <g id="track"></g>
+        <g id="distant-points" visibility="hidden">
+          <g id="saved-points"></g>
+          <g id="current-points"></g>
+        </g>
+      </g>
       <g id="pin"><circle id="pin-dot" r="6" fill="#ffeab0" stroke="#182a30" stroke-width="2"/></g>
     </svg>
     <div class="splash">
@@ -98,7 +121,11 @@
       </div>
     </div>
   </div>
-  <button id="start" type="button">开始定位</button>
+  <div class="controls">
+    <button id="start" type="button">开始定位</button>
+    <button id="overview" type="button" aria-pressed="false" hidden>全览</button>
+    <button id="recenter" type="button" hidden>回到当前位置</button>
+  </div>
   <p id="status" role="status">在室外点「开始定位」，站定等位置点落下。</p>
   <p id="storage-status" role="status"></p>
 </main>
@@ -109,7 +136,15 @@ const countryTitle = id("country");
 const dots = id("revealed"), track = id("track"), pin = id("pin");
 const savedDots = id("saved-revealed"), savedTrack = id("saved-track");
 const storageStatus = id("storage-status");
+const map = id("map"), grid = id("grid"), gridLine = id("grid-line");
+const revealView = id("reveal-view"), routeView = id("route-view");
+const distantPoints = id("distant-points"), savedPoints = id("saved-points"), currentPoints = id("current-points");
+const overviewButton = id("overview"), centerButton = id("recenter");
 const MAP_WIDTH = 360, MAP_HEIGHT = 400, PIXELS_PER_METER = 2.6;
+const MIN_ZOOM = .000001, MAX_ZOOM = 8;
+const pointers = new Map();
+let camera = {scale: 1, x: 0, y: 0};
+let pinPoint = null, exploredBounds = null, overview = false;
 const MAX_STEP_METERS = 35, REVEAL_RADIUS = 50;
 const MIN_COUNTRY_REEL_MS = 2400;
 let footprintDatabase = null;
@@ -285,40 +320,41 @@ function drawRevealedPoint(layer, point) {
   addSVG(layer, "circle", {cx: point.x, cy: point.y, r: REVEAL_RADIUS});
 }
 
-async function restoreFootprints(fix, session) {
-  // Read only the latitude band that can contain footprints visible in this view.
-  const padding = ((MAP_HEIGHT / 2 + REVEAL_RADIUS) / PIXELS_PER_METER + MAX_STEP_METERS) / 111320;
-  const latitude = fix.coords.latitude;
+async function restoreFootprints(session) {
   try {
-    const range = IDBKeyRange.bound(latitude - padding, latitude + padding);
-    const footprints = await footprintTransaction("readonly", store => store.index("latitude").getAll(range));
+    const footprints = await footprintTransaction("readonly", store => store.getAll());
     if (session !== sessionNumber) return;
 
     const revealed = new Set();
-    let segments = 0;
+    const paths = [], anchors = [];
+    const worldWidth = 360 * 111320 * PIXELS_PER_METER * Math.cos(origin.coords.latitude * Math.PI / 180);
+
     for (const {start, end} of footprints) {
       const from = plot({coords: start});
       const to = end ? plot({coords: end}) : from;
-      if (Math.max(from.x, to.x) < -REVEAL_RADIUS || Math.min(from.x, to.x) > MAP_WIDTH + REVEAL_RADIUS ||
-          Math.max(from.y, to.y) < -REVEAL_RADIUS || Math.min(from.y, to.y) > MAP_HEIGHT + REVEAL_RADIUS) continue;
+      // Keep the two ends of a saved segment together at the longitude wrap.
+      if (Math.abs(to.x - from.x) > worldWidth / 2) {
+        to.x += Math.sign(from.x - to.x) * worldWidth;
+      }
       for (const point of [from, to]) {
         const key = `${point.x},${point.y}`;
-        if (!revealed.has(key)) {
-          revealed.add(key);
-          drawRevealedPoint(savedDots, point);
-        }
+        if (revealed.has(key)) continue;
+        revealed.add(key);
+        drawRevealedPoint(savedDots, point);
+        includeFootprint(point);
       }
-      if (end) {
-        addSVG(savedTrack, "path", pathAttributes(from, to));
-        segments++;
-      }
+      if (end) paths.push(pathAttributes(from, to).d);
+      else anchors.push(anchorPath(from));
     }
+
+    if (paths.length) addSVG(savedTrack, "path", {d: paths.join(" ")});
+    if (anchors.length) addSVG(savedPoints, "path", {d: anchors.join(" ")});
     scene.classList.add("history-ready");
-    storageStatus.textContent = segments ? `已恢复附近 ${segments} 段足迹 · 仅保存在本机` : "足迹仅保存在本机。";
+    storageStatus.textContent = paths.length ? `已读取 ${paths.length} 段本机足迹` : "足迹仅保存在本机。";
   } catch {
-    if (session === sessionNumber) {
-      storageStatus.textContent = "浏览器无法读取足迹记录。";
-    }
+    if (session === sessionNumber) storageStatus.textContent = "浏览器无法读取足迹记录。";
+  } finally {
+    if (session === sessionNumber) overviewButton.disabled = false;
   }
 }
 
@@ -330,10 +366,146 @@ function plot(fix) {
   };
 }
 
-function mark(point) {
-  drawRevealedPoint(dots, point);
-  pin.setAttribute("transform", `translate(${point.x} ${point.y})`);
+function anchorPath(point) {
+  return `M${point.x} ${point.y}h.1`;
 }
+
+function mark(point, anchor = false) {
+  drawRevealedPoint(dots, point);
+  if (anchor) addSVG(currentPoints, "path", {d: anchorPath(point)});
+  includeFootprint(point);
+  pinPoint = point;
+  if (overview) fitFootprints();
+  else showCamera(camera.scale, camera.x, camera.y);
+}
+
+function showCamera(scale, x, y) {
+  camera = {scale, x, y};
+  const transform = `matrix(${scale} 0 0 ${scale} ${x} ${y})`;
+  revealView.setAttribute("transform", transform);
+  routeView.setAttribute("transform", transform);
+  distantPoints.setAttribute("visibility", scale < .08 ? "visible" : "hidden");
+
+  const spacing = 26 * 2 ** Math.round(-Math.log2(scale)) * scale;
+  grid.setAttribute("width", spacing);
+  grid.setAttribute("height", spacing);
+  grid.setAttribute("x", x % spacing);
+  grid.setAttribute("y", y % spacing);
+  gridLine.setAttribute("d", `M${spacing} 0H0V${spacing}`);
+
+  if (pinPoint) {
+    const screenX = pinPoint.x * scale + x;
+    const screenY = pinPoint.y * scale + y;
+    pin.setAttribute("transform", `translate(${screenX} ${screenY})`);
+  }
+}
+
+function setOverview(enabled) {
+  overview = enabled;
+  overviewButton.setAttribute("aria-pressed", String(enabled));
+}
+
+function fitFootprints() {
+  if (!exploredBounds) return;
+  const {left, top, right, bottom} = exploredBounds;
+  const margin = 24;
+  const scale = Math.min(
+    1,
+    (MAP_WIDTH - 2 * margin) / (right - left + 2 * REVEAL_RADIUS),
+    (MAP_HEIGHT - 2 * margin) / (bottom - top + 2 * REVEAL_RADIUS)
+  );
+  showCamera(scale, (MAP_WIDTH - (left + right) * scale) / 2,
+    (MAP_HEIGHT - (top + bottom) * scale) / 2);
+}
+
+function includeFootprint(point) {
+  if (!exploredBounds) {
+    exploredBounds = {left: point.x, top: point.y, right: point.x, bottom: point.y};
+    return;
+  }
+  exploredBounds.left = Math.min(exploredBounds.left, point.x);
+  exploredBounds.top = Math.min(exploredBounds.top, point.y);
+  exploredBounds.right = Math.max(exploredBounds.right, point.x);
+  exploredBounds.bottom = Math.max(exploredBounds.bottom, point.y);
+}
+
+function moveCamera(before, after, ratio) {
+  const scale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.scale * ratio));
+  const change = scale / camera.scale;
+  setOverview(false);
+  showCamera(scale, after.x - (before.x - camera.x) * change,
+    after.y - (before.y - camera.y) * change);
+}
+
+function mapPoint(event) {
+  const rect = map.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) * MAP_WIDTH / rect.width,
+    y: (event.clientY - rect.top) * MAP_HEIGHT / rect.height
+  };
+}
+
+function fingerPosition() {
+  const [a, b] = pointers.values();
+  if (!b) return {...a, distance: 0};
+  return {
+    x: (a.x + b.x) / 2,
+    y: (a.y + b.y) / 2,
+    distance: Math.hypot(b.x - a.x, b.y - a.y)
+  };
+}
+
+map.onpointerdown = event => {
+  if (!ready || pointers.size >= 2 || (event.pointerType === "mouse" && event.button !== 0)) return;
+  pointers.set(event.pointerId, mapPoint(event));
+  map.setPointerCapture(event.pointerId);
+};
+
+map.onpointermove = event => {
+  if (!pointers.has(event.pointerId)) return;
+  const before = fingerPosition();
+  pointers.set(event.pointerId, mapPoint(event));
+  const after = fingerPosition();
+  const ratio = before.distance && after.distance ? after.distance / before.distance : 1;
+  moveCamera(before, after, ratio);
+};
+
+map.onpointerup = map.onpointercancel = map.onlostpointercapture = event => {
+  pointers.delete(event.pointerId);
+};
+
+map.addEventListener("wheel", event => {
+  if (!ready) return;
+  event.preventDefault();
+  const point = mapPoint(event);
+  const distance = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? MAP_HEIGHT : 1);
+  moveCamera(point, point, Math.exp(-distance * .002));
+}, {passive: false});
+
+map.onkeydown = event => {
+  if (!ready) return;
+  const center = {x: MAP_WIDTH / 2, y: MAP_HEIGHT / 2};
+  const shifts = {ArrowLeft: [28, 0], ArrowRight: [-28, 0], ArrowUp: [0, 28], ArrowDown: [0, -28]};
+  if (Object.hasOwn(shifts, event.key)) {
+    const [x, y] = shifts[event.key];
+    moveCamera(center, {x: center.x + x, y: center.y + y}, 1);
+  } else if (event.key === "+" || event.key === "=" || event.key === "-") {
+    moveCamera(center, center, event.key === "-" ? .8 : 1.25);
+  } else return;
+  event.preventDefault();
+};
+
+overviewButton.onclick = () => {
+  if (!ready) return;
+  setOverview(true);
+  fitFootprints();
+};
+
+centerButton.onclick = () => {
+  if (!pinPoint) return;
+  setOverview(false);
+  showCamera(1, MAP_WIDTH / 2 - pinPoint.x, MAP_HEIGHT / 2 - pinPoint.y);
+};
 
 async function revealChapter(fix, session, boundaryData) {
   const regions = await boundaryData;
@@ -348,12 +520,14 @@ async function revealChapter(fix, session, boundaryData) {
     scene.classList.add("confirmed");
     status.textContent = name ? `已确认${chapter}。` : "国家或地区暂未确认，正在显示当前位置。";
     timer = setTimeout(() => {
-      mark(plot(fix));
+      mark(plot(fix), true);
       last = fix;
       ready = true;
       scene.classList.add("landed");
-      status.textContent = "已落点。保持亮屏，沿人行道慢走 30–50 米。";
-      restoreFootprints(fix, session);
+      overviewButton.hidden = centerButton.hidden = false;
+      overviewButton.disabled = true;
+      status.textContent = "已落点。双指缩放，拖动浏览，或点「全览」查看足迹。";
+      restoreFootprints(session);
       saveFootprint(fix);
     }, 1150);
   }, remaining);
@@ -384,7 +558,7 @@ function onFix(fix, session, boundaryData) {
   const point = plot(fix);
   if (!last) {
     last = fix;
-    mark(point);
+    mark(point, true);
     saveFootprint(fix);
     return;
   }
@@ -395,7 +569,7 @@ function onFix(fix, session, boundaryData) {
 
   if (seconds > 25 || meters > MAX_STEP_METERS) {
     last = fix;
-    mark(point);
+    mark(point, true);
     saveFootprint(fix);
     status.textContent = "定位有缺口，该段留空。";
     return;
@@ -441,6 +615,13 @@ button.onclick = () => {
   dots.replaceChildren();
   savedTrack.replaceChildren();
   savedDots.replaceChildren();
+  savedPoints.replaceChildren();
+  currentPoints.replaceChildren();
+  pointers.clear();
+  pinPoint = exploredBounds = null;
+  setOverview(false);
+  showCamera(1, 0, 0);
+  overviewButton.hidden = centerButton.hidden = true;
   storageStatus.textContent = "";
   scene.className = "locating";
   reelStartedAt = performance.now();
